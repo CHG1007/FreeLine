@@ -1,0 +1,213 @@
+pipeline {
+    agent any
+
+    parameters {
+        booleanParam(name: 'DEPLOY_ALL', defaultValue: false, description: '변경 감지 무시하고 모든 컴포넌트 배포')
+        string(name: 'SSH_CREDENTIALS_ID', defaultValue: 'infra-ssh-key', description: 'Jenkins SSH Credentials ID')
+    }
+
+    options {
+        gitLabConnection('lab-ssafy')
+    }
+
+    triggers {
+        gitlab(
+            triggerOnPush: true,
+            triggerOnMergeRequest: true,
+            branchFilterType: 'All'
+        )
+    }
+
+    environment {
+        INFRA_DIR    = 'infra'
+        HOSTS_FILE   = 'infra/hosts.conf'
+        DEPLOY_ORDER = 'networks,infisical,jenkins,jenkins-agent,monitoring,monitoring-agent,hadoop,flume-agent,loadtest,nginx'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                updateGitlabCommitStatus name: 'freeline-infra', state: 'pending'
+                script {
+                    if (env.gitlabSourceBranch) {
+                        sh "git checkout origin/${env.gitlabSourceBranch}"
+                    }
+                }
+            }
+        }
+
+        stage('Detect Changes') {
+            steps {
+                script {
+                    def changes = getChangedFiles()
+                    def infraChanges = changes.split('\n').findAll { it.startsWith('infra/') }
+
+                    if (!infraChanges && !params.DEPLOY_ALL) {
+                        echo "infra/ 폴더 변경 없음. 파이프라인 스킵."
+                        currentBuild.result = 'NOT_BUILT'
+                        error("No relevant changes in infra/")
+                    }
+
+                    echo "변경 감지된 파일:\n${infraChanges.join('\n')}"
+
+                    def orderedComponents = env.DEPLOY_ORDER.split(',').toList()
+
+                    if (params.DEPLOY_ALL) {
+                        echo "DEPLOY_ALL: 모든 컴포넌트 배포 대상"
+                        env.CHANGED_COMPONENTS = orderedComponents.findAll { comp ->
+                            fileExists("${env.INFRA_DIR}/${comp}/docker-compose.yml")
+                        }.join(',')
+                    } else {
+                        def changedSet = [] as Set
+                        infraChanges.each { file ->
+                            def component = file.split('/')[1]
+                            if (fileExists("${env.INFRA_DIR}/${component}/docker-compose.yml")) {
+                                changedSet.add(component)
+                            }
+                        }
+                        env.CHANGED_COMPONENTS = orderedComponents.findAll { changedSet.contains(it) }.join(',')
+                    }
+
+                    if (!env.CHANGED_COMPONENTS) {
+                        echo "변경된 인프라 컴포넌트 없음. 배포 스킵."
+                    } else {
+                        echo "배포 대상 (순서 보장): ${env.CHANGED_COMPONENTS}"
+                    }
+                }
+            }
+        }
+
+        stage('Load Host Mapping') {
+            when {
+                expression { isMainBranch() && env.CHANGED_COMPONENTS }
+            }
+            steps {
+                script {
+                    def hostMap = [:]
+                    def lines = readFile(env.HOSTS_FILE).split('\n')
+                    lines.each { line ->
+                        line = line.trim()
+                        if (line && !line.startsWith('#')) {
+                            def parts = line.split('=', 2)
+                            if (parts.size() == 2) {
+                                hostMap[parts[0].trim()] = parts[1].trim()
+                            }
+                        }
+                    }
+                    env.HOST_MAP_JSON = groovy.json.JsonOutput.toJson(hostMap)
+                    echo "Host mapping loaded: ${env.HOST_MAP_JSON}"
+                }
+            }
+        }
+
+        stage('Ensure Networks on All Hosts') {
+            when {
+                expression { isMainBranch() && env.CHANGED_COMPONENTS }
+            }
+            steps {
+                script {
+                    def hostMap = new HashMap(new groovy.json.JsonSlurper().parseText(env.HOST_MAP_JSON))
+                    def targetHosts = env.CHANGED_COMPONENTS.split(',').collect { hostMap[it] ?: 'localhost' }.unique()
+
+                    targetHosts.each { host ->
+                        echo "네트워크 확인: ${host}"
+                        ensureNetwork('infra-public', host, params.SSH_CREDENTIALS_ID)
+                    }
+                }
+            }
+        }
+
+        stage('Deploy Components') {
+            when {
+                expression { isMainBranch() && env.CHANGED_COMPONENTS }
+            }
+            steps {
+                script {
+                    def hostMap = new HashMap(new groovy.json.JsonSlurper().parseText(env.HOST_MAP_JSON))
+                    def components = env.CHANGED_COMPONENTS.split(',')
+
+                    components.each { component ->
+                        if (component == 'networks') return
+                        if (component == 'jenkins-agent') {
+                            echo "⚠️  jenkins-agent 자기 자신 배포 스킵 (수동 배포 필요)"
+                            return
+                        }
+
+                        def targetHost = hostMap[component] ?: 'localhost'
+                        stage("Deploy: ${component} → ${targetHost}") {
+                            deployComponent(component, targetHost, params.SSH_CREDENTIALS_ID)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            updateGitlabCommitStatus name: 'freeline-infra', state: 'success'
+        }
+        notBuilt {
+            updateGitlabCommitStatus name: 'freeline-infra', state: 'success'
+        }
+        aborted {
+            updateGitlabCommitStatus name: 'freeline-infra', state: 'canceled'
+        }
+        failure {
+            updateGitlabCommitStatus name: 'freeline-infra', state: 'failed'
+        }
+        cleanup {
+            cleanWs()
+        }
+    }
+}
+
+// MR: origin/main 대비 전체 변경 파일, Push: 직전 커밋 대비
+def getChangedFiles() {
+    if (env.gitlabMergeRequestIid) {
+        return sh(script: 'git diff --name-only origin/main...HEAD', returnStdout: true).trim()
+    }
+    return sh(
+        script: 'git diff --name-only HEAD~1 HEAD 2>/dev/null || git log --name-only --pretty=format: -1 HEAD',
+        returnStdout: true
+    ).trim()
+}
+
+// main 브랜치 push 또는 수동 실행일 때 true (MR 이벤트 제외)
+def isMainBranch() {
+    if (env.gitlabMergeRequestIid) return false
+    if (env.BRANCH_NAME == 'main' || env.gitlabBranch == 'main') return true
+    def branch = sh(script: 'git rev-parse --abbrev-ref HEAD 2>/dev/null || true', returnStdout: true).trim()
+    if (branch == 'HEAD') {
+        def onMain = sh(script: 'git branch -r --contains HEAD 2>/dev/null | grep -q origin/main && echo true || echo false', returnStdout: true).trim()
+        return onMain == 'true'
+    }
+    return branch == 'main'
+}
+
+def ensureNetwork(String networkName, String host, String sshCredId) {
+    def cmd = "docker network create ${networkName} 2>/dev/null || echo 'Network ${networkName} already exists'"
+    if (host == 'localhost' || host == '127.0.0.1') {
+        sh cmd
+    } else {
+        withCredentials([sshUserPrivateKey(credentialsId: sshCredId, keyFileVariable: 'SSH_KEY')]) {
+            sh "ssh -i \$SSH_KEY -o StrictHostKeyChecking=no ${host} '${cmd}'"
+        }
+    }
+}
+
+def deployComponent(String component, String host, String sshCredId) {
+    if (host == 'localhost' || host == '127.0.0.1') {
+        sh "infra/scripts/deploy.sh ${component}"
+    } else {
+        withCredentials([sshUserPrivateKey(credentialsId: sshCredId, keyFileVariable: 'SSH_KEY')]) {
+            def remoteBase = '/home/ubuntu/infra'
+            sh "ssh -i \$SSH_KEY -o StrictHostKeyChecking=no ${host} 'mkdir -p ${remoteBase}/scripts'"
+            sh "scp -i \$SSH_KEY -o StrictHostKeyChecking=no -r infra/${component} ${host}:${remoteBase}/"
+            sh "scp -i \$SSH_KEY -o StrictHostKeyChecking=no infra/scripts/deploy.sh ${host}:${remoteBase}/scripts/"
+            sh "ssh -i \$SSH_KEY -o StrictHostKeyChecking=no ${host} 'chmod +x ${remoteBase}/scripts/deploy.sh && ${remoteBase}/scripts/deploy.sh ${component}'"
+        }
+    }
+}

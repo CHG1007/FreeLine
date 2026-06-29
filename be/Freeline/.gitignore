@@ -1,0 +1,83 @@
+# [Build Results]
+HELP.md
+.gradle/
+build/
+bin/
+out/
+!gradle/wrapper/gradle-wrapper.jar
+
+# [Environment Variables & Secrets]
+.env
+.local.env
+*.env.*
+application-local.properties
+application-live.yml
+application-local.yml
+
+# Firebase service account key
+*service-account*.json
+*firebase*private*.json
+*firebase*credential*.json
+**/firebase/*.json
+firebase_env.json
+secrets/
+
+# [Database & Infrastructure]
+postgres_data/
+redis_data/
+kafka_data/
+zookeeper_data/
+docker-compose.test.yml
+.docker/
+
+# [IDE - IntelliJ IDEA]
+.idea/
+*.iws
+*.iml
+*.ipr
+.shelf/
+gen/
+out/
+
+# [IDE - VS Code]
+.vscode/
+*.code-workspace
+.history/
+
+# [IDE - Eclipse / STS / NetBeans]
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+
+# [OS / System Files]
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# [Others]
+#docs/
+ai/draft/
+infisical.exe
+node_modules/
+.npm/
+dist/
+tmp/
+temp/
+*.log
+*.temp
+/tree.txt
+docker-compose-local.yml
